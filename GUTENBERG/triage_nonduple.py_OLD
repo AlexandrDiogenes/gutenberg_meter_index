@@ -1,0 +1,151 @@
+import json
+import re
+from collections import Counter, defaultdict
+from pathlib import Path
+
+INPUT_FILE = Path("output/Messy_NonDuple_Pile.jsonl")
+OUT_DUPLE_SUB = Path("output/Duple_Substituted.jsonl")
+OUT_PROSE = Path("output/Prose_And_Editorial_Noise.jsonl")
+OUT_EPICS_TXT = Path("output/Continuous_Epics_Summary.txt")
+OUT_CANDIDATES_JSONL = Path("output/NonDuple_Candidate_Poems.jsonl")
+OUT_CANDIDATES_TXT = Path("output/NonDuple_Candidate_Poems.txt")
+
+# Continuous epics / book-length non-stanzaic works to summarize once rather than flood snippets
+KNOWN_CONTINUOUS_GIDS = {
+    "19",    # Longfellow - Song of Hiawatha
+    "20",    # Milton - Paradise Lost
+    "58",    # Milton - Paradise Regained
+    "2039",  # Longfellow - Evangeline
+    "8187", "1365", "28591", "2620", "23972", "1304",
+    "24869", "34237", "2619", "937", "30501", "1287",
+    "1852", "30599", "6652",
+}
+
+HIGH_VOLUME_BOOK_THRESHOLD = 75  # Books with >= 75 low-parity blocks are flagged as continuous works
+
+
+def is_likely_prose(block: dict) -> bool:
+    lines = block.get("lines", [])
+    syls = block.get("syllable_lengths", [])
+    if not lines or not syls:
+        return True
+
+    avg_syl = sum(syls) / len(syls)
+    lowercase_starts = sum(
+        1 for ln in lines if ln.lstrip(' "\'([`') and ln.lstrip(' "\'([`')[0].islower()
+    )
+    mid_line_periods = sum(
+        1 for ln in lines if re.search(r"[a-z]{3,}\.\s+[A-Z]", ln)
+    )
+
+    # Gutenberg prose wrapping: long lines (>=15 syls) + lowercase line starts or mid-line sentences
+    if avg_syl >= 15.0 and (lowercase_starts >= 2 or mid_line_periods >= 1):
+        return True
+    if lowercase_starts >= 3 and avg_syl >= 13.0:
+        return True
+    return False
+
+
+def main():
+    low_parity_blocks = []
+    duple_sub_count = 0
+    prose_count = 0
+
+    with INPUT_FILE.open("r", encoding="utf-8") as fin, \
+         OUT_DUPLE_SUB.open("w", encoding="utf-8") as f_dup, \
+         OUT_PROSE.open("w", encoding="utf-8") as f_prose:
+
+        for raw in fin:
+            block = json.loads(raw)
+            if block["parity_ratio"] > 0.54:
+                f_dup.write(raw)
+                duple_sub_count += 1
+            elif is_likely_prose(block):
+                f_prose.write(raw)
+                prose_count += 1
+            else:
+                low_parity_blocks.append(block)
+
+    # Count remaining low-parity blocks per book (gid)
+    gid_counts = Counter(b["gid"] for b in low_parity_blocks)
+    epic_gids = {
+        gid for gid, cnt in gid_counts.items()
+        if gid in KNOWN_CONTINUOUS_GIDS or cnt >= HIGH_VOLUME_BOOK_THRESHOLD
+    }
+
+    epic_blocks_by_gid = defaultdict(list)
+    poem_blocks_by_gid = defaultdict(list)
+
+    for b in low_parity_blocks:
+        if b["gid"] in epic_gids:
+            epic_blocks_by_gid[b["gid"]].append(b)
+        else:
+            poem_blocks_by_gid[b["gid"]].append(b)
+
+    # 1. Write Continuous Epics Summary (1 entry per book)
+    with OUT_EPICS_TXT.open("w", encoding="utf-8") as f_epics:
+        f_epics.write(f"=== CONTINUOUS / HIGH-VOLUME WORKS ({len(epic_blocks_by_gid)} books) ===\n\n")
+        for gid, blocks in sorted(epic_blocks_by_gid.items(), key=lambda x: -len(x[1])):
+            blocks.sort(key=lambda b: b["start_line"])
+            sample = blocks[0]["lines"]
+            f_epics.write(f"GID: {gid} | Low-Parity Blocks: {len(blocks)} | Sample at line {blocks[0]['start_line']}:\n")
+            for ln in sample:
+                f_epics.write(f"    {ln}\n")
+            f_epics.write("\n")
+
+    # 2. Cluster nearby blocks within remaining books into Poem Candidates
+    clusters = []
+    for gid, blocks in sorted(poem_blocks_by_gid.items(), key=lambda x: int(x[0]) if x[0].isdigit() else x[0]):
+        blocks.sort(key=lambda b: b["start_line"])
+        curr = [blocks[0]]
+        for b in blocks[1:]:
+            if b["start_line"] - curr[-1]["start_line"] <= 50:
+                curr.append(b)
+            else:
+                clusters.append(curr)
+                curr = [b]
+        clusters.append(curr)
+
+    # Sort clusters so multi-stanza poems (strongest sustained non-duple signal) appear first
+    clusters.sort(key=lambda c: (-len(c), int(c[0]["gid"]) if c[0]["gid"].isdigit() else 999999, c[0]["start_line"]))
+
+    with OUT_CANDIDATES_JSONL.open("w", encoding="utf-8") as f_cjson, \
+         OUT_CANDIDATES_TXT.open("w", encoding="utf-8") as f_ctxt:
+
+        f_ctxt.write(f"=== NON-DUPLE CANDIDATE POEM CLUSTERS ({len(clusters)} clusters from {sum(len(c) for c in clusters)} blocks) ===\n")
+        f_ctxt.write("Sorted by cluster size (sustained multi-stanza non-duple poems first).\n\n")
+
+        for idx, cluster in enumerate(clusters, 1):
+            gid = cluster[0]["gid"]
+            start_ln = cluster[0]["start_line"]
+            end_ln = cluster[-1]["start_line"] + 3
+            avg_syls = round(
+                sum(sum(b["syllable_lengths"]) / len(b["syllable_lengths"]) for b in cluster) / len(cluster), 1
+            )
+            record = {
+                "cluster_id": idx,
+                "gid": gid,
+                "start_line": start_ln,
+                "end_line": end_ln,
+                "block_count": len(cluster),
+                "avg_syllables": avg_syls,
+                "sample_lines": cluster[0]["lines"],
+            }
+            f_cjson.write(json.dumps(record) + "\n")
+
+            f_ctxt.write(
+                f"[{idx}] GID: {gid} | Lines {start_ln}-{end_ln} | Blocks: {len(cluster)} | Avg Syls: {avg_syls}\n"
+            )
+            for ln in cluster[0]["lines"]:
+                f_ctxt.write(f"    {ln}\n")
+            f_ctxt.write("\n")
+
+    print("=== TRIAGE NON-DUPLE SUMMARY ===")
+    print(f"  Duple_Substituted (>0.54):      {duple_sub_count:,} blocks")
+    print(f"  Prose_And_Editorial_Noise:      {prose_count:,} blocks")
+    print(f"  Continuous_Epics_Summary:       {len(epic_blocks_by_gid):,} books ({sum(len(v) for v in epic_blocks_by_gid.values()):,} blocks)")
+    print(f"  NonDuple_Candidate_Poems:       {len(clusters):,} poem clusters ({sum(len(c) for c in clusters):,} blocks)")
+
+
+if __name__ == "__main__":
+    main()
